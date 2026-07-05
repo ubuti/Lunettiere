@@ -1,5 +1,7 @@
 import os
 import re
+import shutil
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -17,6 +19,11 @@ class OCRApp:
         self.image_path = None
         self.current_image = None
         self.processed_image = None
+        self._is_processing = False
+        self._ocr_thread = None
+        self._preprocessed_thresh = None
+        self._preprocessed_source = None
+        self._action_buttons = []
 
         self._configure_tesseract()
         self._build_ui()
@@ -30,8 +37,49 @@ class OCRApp:
         ]
         for candidate in candidates:
             if os.path.exists(candidate):
-                pytesseract.pytesseract.tesseract_cmd = candidate
-                return
+                tesseract_cmd = candidate
+                break
+
+        if not tesseract_cmd:
+            tesseract_cmd = shutil.which("tesseract")
+
+        if tesseract_cmd:
+            pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+
+        tessdata_dir = self._find_tessdata_dir(tesseract_cmd)
+        if tessdata_dir:
+            os.environ["TESSDATA_PREFIX"] = tessdata_dir
+
+    def _find_tessdata_dir(self, tesseract_cmd):
+        candidate_dirs = []
+
+        if tesseract_cmd:
+            tesseract_dir = os.path.dirname(tesseract_cmd)
+            candidate_dirs.extend(
+                [
+                    os.path.join(tesseract_dir, "..", "share", "tessdata"),
+                    os.path.join(tesseract_dir, "..", "..", "share", "tessdata"),
+                    os.path.join(os.path.dirname(tesseract_dir), "share", "tessdata"),
+                ]
+            )
+
+        candidate_dirs.extend(
+            [
+                "/opt/homebrew/share/tessdata",
+                "/usr/local/share/tessdata",
+                "/usr/share/tessdata",
+                "/Users/inuit/miniconda3/share/tessdata",
+                "/Users/inuit/miniconda3/envs/computervision/share/tessdata",
+                os.path.expanduser("~/tessdata"),
+            ]
+        )
+
+        for path in candidate_dirs:
+            resolved = os.path.abspath(os.path.expanduser(path))
+            if os.path.isdir(resolved) and os.path.exists(os.path.join(resolved, "eng.traineddata")):
+                return resolved
+
+        return None
 
     def _build_ui(self):
         main = ttk.Frame(self.root, padding=12)
@@ -40,8 +88,11 @@ class OCRApp:
         top = ttk.Frame(main)
         top.pack(fill="x", pady=(0, 10))
 
-        ttk.Button(top, text="Upload Photo", command=self.upload_photo).pack(side="left")
-        ttk.Button(top, text="Run OCR", command=self.run_ocr).pack(side="left", padx=(10, 0))
+        upload_button = ttk.Button(top, text="Upload Photo", command=self.upload_photo)
+        upload_button.pack(side="left")
+        run_button = ttk.Button(top, text="Run OCR", command=self.run_ocr)
+        run_button.pack(side="left", padx=(10, 0))
+        self._action_buttons = [upload_button, run_button]
 
         self.path_var = tk.StringVar(value="No file selected")
         ttk.Label(top, textvariable=self.path_var, wraplength=700).pack(side="left", padx=(12, 0))
@@ -76,8 +127,11 @@ class OCRApp:
             messagebox.showerror("Error", "The selected file could not be read as an image.")
             return
 
-        self.current_image = image
-        self._display_preview(image)
+        self.current_image = self._resize_for_processing(image)
+        self._preprocessed_thresh = None
+        self._preprocessed_source = None
+        self._prepare_for_ocr(self.current_image)
+        self._display_preview(self.current_image)
         self.result_text.delete("1.0", "end")
         self.result_text.insert("1.0", "Image loaded. Click 'Run OCR' to extract text.")
 
@@ -86,11 +140,56 @@ class OCRApp:
             messagebox.showwarning("Warning", "Please upload an image first.")
             return
 
-        processed, text, annotated = self._ocr_with_boxes(self.current_image)
+        if self._is_processing:
+            return
+
+        self._is_processing = True
+        self._set_busy_state(True)
+        self.result_text.delete("1.0", "end")
+        self.result_text.insert("1.0", "Processing image...")
+
+        self._ocr_thread = threading.Thread(target=self._run_ocr_in_background, daemon=True)
+        self._ocr_thread.start()
+
+    def _run_ocr_in_background(self):
+        try:
+            processed, text, annotated = self._ocr_with_boxes(self.current_image)
+            self.root.after(0, lambda: self._finish_ocr(processed, text, annotated, None))
+        except Exception as exc:
+            self.root.after(0, lambda: self._finish_ocr(None, "", None, exc))
+
+    def _finish_ocr(self, processed, text, annotated, error):
+        self._is_processing = False
+        self._set_busy_state(False)
+
+        if error is not None:
+            messagebox.showerror("OCR Error", f"OCR processing failed.\n\nDetails: {error}")
+            self.result_text.delete("1.0", "end")
+            self.result_text.insert("1.0", "OCR failed. Please try again.")
+            return
+
         self.processed_image = processed
         self._display_preview(annotated)
         self.result_text.delete("1.0", "end")
         self.result_text.insert("1.0", text or "No readable text detected.")
+
+    def _set_busy_state(self, busy):
+        state = "disabled" if busy else "normal"
+        cursor = "wait" if busy else ""
+        for button in self._action_buttons:
+            button.configure(state=state)
+        self.root.configure(cursor=cursor)
+
+    def _resize_for_processing(self, image):
+        height, width = image.shape[:2]
+        max_dimension = 1600
+        if max(height, width) <= max_dimension:
+            return image
+
+        scale = max_dimension / float(max(height, width))
+        new_width = max(1, int(width * scale))
+        new_height = max(1, int(height * scale))
+        return cv2.resize(image, (new_width, new_height), interpolation=cv2.INTER_AREA)
 
     def _display_preview(self, image):
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -120,7 +219,21 @@ class OCRApp:
                 return 0
         return 0
 
-    def _ocr_with_boxes(self, image):
+    def _normalize_ocr_text(self, text):
+        if not text:
+            return ""
+
+        lines = []
+        for raw_line in text.splitlines():
+            line = re.sub(r"[ \t]+", " ", raw_line).strip()
+            if line:
+                lines.append(line)
+        return "\n".join(lines)
+
+    def _prepare_for_ocr(self, image):
+        if self._preprocessed_source is image and self._preprocessed_thresh is not None:
+            return self._preprocessed_thresh
+
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         gray = cv2.fastNlMeansDenoising(gray, None, 20, 7, 21)
         gray = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
@@ -138,6 +251,13 @@ class OCRApp:
         thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
         thresh = cv2.bitwise_not(thresh)
 
+        self._preprocessed_thresh = thresh
+        self._preprocessed_source = image
+        return thresh
+
+    def _ocr_with_boxes(self, image):
+        thresh = self._prepare_for_ocr(image)
+
         configs = ["--oem 3 --psm 6", "--oem 3 --psm 11", "--oem 3 --psm 3"]
         best_text = ""
         best_conf = -1
@@ -146,7 +266,7 @@ class OCRApp:
 
         for config in configs:
             text = pytesseract.image_to_string(thresh, config=config)
-            cleaned = re.sub(r"\s+", " ", text).strip()
+            cleaned = self._normalize_ocr_text(text)
             data = pytesseract.image_to_data(
                 thresh,
                 output_type=pytesseract.Output.DICT,
@@ -163,21 +283,80 @@ class OCRApp:
 
         annotated = image.copy()
         if best_data is not None:
-            scale_x = image.shape[1] / thresh.shape[1]
-            scale_y = image.shape[0] / thresh.shape[0]
-            for i in range(len(best_data["text"])):
-                text = best_data["text"][i].strip()
-                conf = self._parse_confidence(best_data["conf"][i])
-                if not text or conf < 40:
+            text_zones = self._build_text_zones(best_data, image, thresh)
+            for zone in text_zones:
+                x0, y0, x1, y1 = zone["bbox"]
+                cv2.rectangle(annotated, (x0, y0), (x1, y1), (255, 0, 0), 2)
+
+            zone_texts = []
+            for zone in text_zones:
+                x0, y0, x1, y1 = zone["bbox"]
+                pad = 8
+                x0 = max(0, x0 - pad)
+                y0 = max(0, y0 - pad)
+                x1 = min(image.shape[1], x1 + pad)
+                y1 = min(image.shape[0], y1 + pad)
+                cropped = image[y0:y1, x0:x1]
+                if cropped.size == 0:
                     continue
-                x = int(best_data["left"][i] * scale_x)
-                y = int(best_data["top"][i] * scale_y)
-                w = int(best_data["width"][i] * scale_x)
-                h = int(best_data["height"][i] * scale_y)
-                cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 255, 0), 2)
-                cv2.putText(annotated, text, (x, max(0, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+                zone_text = self._normalize_ocr_text(pytesseract.image_to_string(cropped, config=best_config))
+                if zone_text:
+                    zone_texts.append(zone_text)
+            best_text = "\n\n".join(zone_texts) if zone_texts else best_text
 
         return thresh, best_text, annotated
+
+    def _build_text_zones(self, data, image, thresh):
+        scale_x = image.shape[1] / thresh.shape[1]
+        scale_y = image.shape[0] / thresh.shape[0]
+        zones = {}
+
+        block_nums = data.get("block_num", [])
+        par_nums = data.get("par_num", [])
+        lefts = data.get("left", [])
+        tops = data.get("top", [])
+        widths = data.get("width", [])
+        heights = data.get("height", [])
+        texts = data.get("text", [])
+        confs = data.get("conf", [])
+
+        for i in range(len(texts)):
+            text = texts[i].strip()
+            conf = self._parse_confidence(confs[i])
+            if not text or conf < 40:
+                continue
+
+            try:
+                block_num = int(block_nums[i])
+                par_num = int(par_nums[i])
+            except (ValueError, IndexError):
+                continue
+
+            x = int(lefts[i] * scale_x)
+            y = int(tops[i] * scale_y)
+            w = int(widths[i] * scale_x)
+            h = int(heights[i] * scale_y)
+            key = (block_num, par_num)
+
+            if key not in zones:
+                zones[key] = {
+                    "bbox": [x, y, x + w, y + h],
+                }
+            else:
+                zones[key]["bbox"][0] = min(zones[key]["bbox"][0], x)
+                zones[key]["bbox"][1] = min(zones[key]["bbox"][1], y)
+                zones[key]["bbox"][2] = max(zones[key]["bbox"][2], x + w)
+                zones[key]["bbox"][3] = max(zones[key]["bbox"][3], y + h)
+
+        ordered_zones = []
+        for zone in zones.values():
+            x0, y0, x1, y1 = zone["bbox"]
+            if x1 - x0 < 12 or y1 - y0 < 12:
+                continue
+            ordered_zones.append({"bbox": [x0, y0, x1, y1]})
+
+        ordered_zones.sort(key=lambda item: (item["bbox"][1], item["bbox"][0]))
+        return ordered_zones
 
 
 def main():
